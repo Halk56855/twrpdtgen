@@ -46,33 +46,25 @@ jobs:
 
       - name: Extract kernel and dtb
         run: |
-          mkdir -p out/prebuilt
-          python3 - <<'PY'
-          import pathlib, subprocess
+          mkdir -p out/prebuilt tools
+          curl -fsSL \
+            "https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/unpack_bootimg.py?format=TEXT" \
+            | base64 -d > tools/unpack_bootimg.py
+          chmod +x tools/unpack_bootimg.py
 
-          stock = pathlib.Path("stock_imgs")
-          out = pathlib.Path("out/prebuilt")
+          mkdir -p unpack_boot unpack_vendor_boot
+          python3 tools/unpack_bootimg.py --boot_img stock_imgs/boot.img --out unpack_boot
+          python3 tools/unpack_bootimg.py --boot_img stock_imgs/vendor_boot.img --out unpack_vendor_boot
 
-          for img, name in [("boot.img", "kernel"), ("vendor_boot.img", "dtb")]:
-              p = stock / img
-              if not p.exists():
-                  continue
-              work = pathlib.Path(f"unpack_{img}")
-              work.mkdir(exist_ok=True)
-              res = subprocess.run(
-                  ["unpack_bootimg", "--boot_img", str(p), "--out", str(work)],
-                  capture_output=True,
-                  text=True,
-              )
-              if res.returncode == 0:
-                  if name == "kernel" and (work / "kernel").exists():
-                      (out / "kernel").write_bytes((work / "kernel").read_bytes())
-                  if name == "dtb":
-                      for cand in [work / "dtb", work / "dtb.img"]:
-                          if cand.exists():
-                              (out / "dtb.img").write_bytes(cand.read_bytes())
-                              break
-          PY
+          if [ -f unpack_boot/kernel ]; then
+            cp -f unpack_boot/kernel out/prebuilt/kernel
+          fi
+          if [ -f unpack_vendor_boot/dtb ]; then
+            cp -f unpack_vendor_boot/dtb out/prebuilt/dtb.img
+          elif [ -f unpack_vendor_boot/dtb.img ]; then
+            cp -f unpack_vendor_boot/dtb.img out/prebuilt/dtb.img
+          fi
+
           ls -lh out/prebuilt || true
 
       - name: Extract modules from vendor_dlkm.img
