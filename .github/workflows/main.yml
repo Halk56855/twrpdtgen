@@ -1,0 +1,143 @@
+name: Extract Lake Stock Modules & Prebuilts
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag in twrpdtgen containing stock images"
+        required: true
+        default: "tool"
+      target_device_repo:
+        description: "Device tree repo (owner/repo)"
+        required: true
+        default: "Halk56855/android_device_xiaomi_lake_TWRP"
+      target_branch:
+        description: "Branch to update"
+        required: true
+        default: "fox_12.1"
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Install extraction tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            erofs-utils e2fsprogs p7zip-full abootimg android-sdk-libsparse-utils kmod curl jq
+
+      - name: Download stock images from twrpdtgen release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p stock_imgs
+          gh release download "$TAG" \
+            --repo Halk56855/twrpdtgen \
+            --dir stock_imgs \
+            --pattern "*.img"
+          ls -lh stock_imgs
+
+      - name: Extract kernel and dtb
+        run: |
+          mkdir -p out/prebuilt
+          python3 - <<'PY'
+          import subprocess, pathlib
+          stock = pathlib.Path("stock_imgs")
+          out = pathlib.Path("out/prebuilt")
+          # Try unpack_bootimg if available, else fallback to abootimg/mkbootimg tools
+          for img, name in [("boot.img", "kernel"), ("vendor_boot.img", "dtb")]:
+              p = stock / img
+              if not p.exists():
+                  continue
+              work = pathlib.Path(f"unpack_{img}")
+              work.mkdir(exist_ok=True)
+              res = subprocess.run(["unpack_bootimg", "--boot_img", str(p), "--out", str(work)], capture_output=True, text=True)
+              if res.returncode == 0:
+                  if name == "kernel" and (work / "kernel").exists():
+                      (out / "kernel").write_bytes((work / "kernel").read_bytes())
+                  if name == "dtb":
+                      for cand in [work / "dtb", work / "dtb.img"]:
+                          if cand.exists():
+                              (out / "dtb.img").write_bytes(cand.read_bytes())
+                              break
+          PY
+          ls -lh out/prebuilt || true
+
+      - name: Extract modules from vendor_dlkm.img
+        run: |
+          mkdir -p dlkm_mnt out/modules
+          IMG="stock_imgs/vendor_dlkm.img"
+          if extract.erofs -i "$IMG" -o dlkm_mnt 2>/dev/null; then
+            echo "Extracted via EROFS"
+          else
+            7z x -y "$IMG" -odlkm_mnt >/dev/null || {
+              sudo mount -o loop,ro "$IMG" dlkm_mnt
+            }
+          fi
+
+          find dlkm_mnt -type f -name "*.ko" > all_ko.txt
+          echo "Total .ko found: $(wc -l < all_ko.txt)"
+
+          WANTED=(
+            "ft8057m_spi.ko"
+            "ft8057p_spi.ko"
+            "lct_tp.ko"
+            "xiaomi_touch.ko"
+            "flashlight.ko"
+            "mtk_bp_thl.ko"
+            "regulator-vibrator.ko"
+          )
+
+          for m in "${WANTED[@]}"; do
+            hit=$(grep -m1 "/${m}$" all_ko.txt || true)
+            if [ -n "$hit" ]; then
+              cp -f "$hit" "out/modules/$m"
+              echo "Copied $m <- $hit"
+            else
+              echo "MISSING: $m"
+            fi
+          done
+
+          echo "=== Vermagic check ==="
+          for f in out/modules/*.ko; do
+            [ -e "$f" ] || continue
+            echo "--- $(basename "$f") ---"
+            modinfo "$f" | grep -E "filename|vermagic|depends" || true
+          done
+
+      - name: Upload extracted bundle as Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lake-stock-modules-and-prebuilts
+          path: out/
+
+      - name: Push to device tree (optional if GH_PAT is set)
+        if: ${{ secrets.GH_PAT != '' }}
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          REPO: ${{ inputs.target_device_repo }}
+          BRANCH: ${{ inputs.target_branch }}
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git clone --depth 1 -b "$BRANCH" "https://x-access-token:${GH_PAT}@github.com/${REPO}.git" dev_tree
+          mkdir -p dev_tree/recovery/root/lib/modules dev_tree/prebuilt
+          cp -f out/modules/*.ko dev_tree/recovery/root/lib/modules/ 2>/dev/null || true
+          cp -f out/prebuilt/kernel dev_tree/prebuilt/kernel 2>/dev/null || true
+          cp -f out/prebuilt/dtb.img dev_tree/prebuilt/dtb.img 2>/dev/null || true
+          cd dev_tree
+          git status
+          if ! git diff --quiet; then
+            git add recovery/root/lib/modules prebuilt
+            git commit -m "lake: sync touch/torch/vibrator modules and prebuilts from stock vendor_dlkm"
+            git push origin "$BRANCH"
+          else
+            echo "No changes to push"
+          fi
