@@ -48,17 +48,22 @@ jobs:
         run: |
           mkdir -p out/prebuilt
           python3 - <<'PY'
-          import subprocess, pathlib
+          import pathlib, subprocess
+
           stock = pathlib.Path("stock_imgs")
           out = pathlib.Path("out/prebuilt")
-          # Try unpack_bootimg if available, else fallback to abootimg/mkbootimg tools
+
           for img, name in [("boot.img", "kernel"), ("vendor_boot.img", "dtb")]:
               p = stock / img
               if not p.exists():
                   continue
               work = pathlib.Path(f"unpack_{img}")
               work.mkdir(exist_ok=True)
-              res = subprocess.run(["unpack_bootimg", "--boot_img", str(p), "--out", str(work)], capture_output=True, text=True)
+              res = subprocess.run(
+                  ["unpack_bootimg", "--boot_img", str(p), "--out", str(work)],
+                  capture_output=True,
+                  text=True,
+              )
               if res.returncode == 0:
                   if name == "kernel" and (work / "kernel").exists():
                       (out / "kernel").write_bytes((work / "kernel").read_bytes())
@@ -119,12 +124,15 @@ jobs:
           path: out/
 
       - name: Push to device tree (optional if GH_PAT is set)
-        if: ${{ secrets.GH_PAT != '' }}
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
           REPO: ${{ inputs.target_device_repo }}
           BRANCH: ${{ inputs.target_branch }}
         run: |
+          if [ -z "$GH_PAT" ]; then
+            echo "GH_PAT not set; skipping push"
+            exit 0
+          fi
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git clone --depth 1 -b "$BRANCH" "https://x-access-token:${GH_PAT}@github.com/${REPO}.git" dev_tree
